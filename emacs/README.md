@@ -2,6 +2,36 @@
 
 These are the project and code-navigation keys configured in `init.el`.
 
+## Setup on a new machine
+
+Emacs packages install themselves on first start. The language servers are
+separate programs:
+
+```sh
+npm install --global typescript-language-server typescript@6 \
+  vscode-langservers-extracted intelephense yaml-language-server bash-language-server
+gem install bundler ruby-lsp rubocop
+```
+
+Install `shellcheck` with the system package manager to get shell diagnostics.
+Then restart Emacs and run `M-x its/install-grammars` once for tree-sitter
+highlighting (needs git and a C compiler). Without it, the regular highlighting
+stays active. `C-c x v` shows which tools and grammars are missing.
+
+## Completion
+
+The popup opens after two characters. It offers language server results, or
+file paths, language keywords and words from open buffers.
+
+| Key | Action |
+|---|---|
+| `TAB` | Accept the completion |
+| `M-n` / `M-p` | Next / previous candidate |
+| `C-g` | Close the popup |
+| `RET` | Always a newline |
+
+In a terminal the popup needs Emacs 31. Older versions show an inline preview.
+
 ## General
 
 | Key | Action |
@@ -56,7 +86,10 @@ Code actions and formatting are optional server capabilities.
 | `C-c r c` | Check the current Ruby file with RuboCop |
 | `C-c r a` | Autocorrect safe RuboCop offenses |
 
-RuboCop checks are on demand. IRB evaluation does not require Eglot.
+RuboCop underlines offenses while you type. Projects with a Gemfile use
+`ruby-lsp`, which needs RuboCop in that Gemfile. Files without a Gemfile use
+`rubocop --lsp` directly, which has diagnostics and formatting but no
+go-to-definition. IRB evaluation does not require Eglot.
 
 ## Markdown
 
