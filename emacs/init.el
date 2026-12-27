@@ -148,9 +148,104 @@
                           nil t))
       (user-error "No file buffers are open for this project"))))
 
-;; Built-in in-buffer completion (Emacs 30+)
-(when (fboundp 'global-completion-preview-mode)
-  (global-completion-preview-mode 1))
+;; corfu - completion popup while typing; TAB accepts, RET stays a newline
+;; Terminal frames can only draw the popup on Emacs 31+, so older terminal
+;; sessions keep the built-in inline preview instead.
+(use-package corfu
+  :ensure t
+  :demand t
+  :custom
+  (corfu-auto t)
+  (corfu-auto-delay 0.15)
+  (corfu-auto-prefix 2)
+  (corfu-cycle t)
+  (corfu-popupinfo-delay '(0.5 . 0.2))
+  :config
+  (keymap-unset corfu-map "RET")
+  (if (or (display-graphic-p) (daemonp) (>= emacs-major-version 31))
+      (progn
+        (global-corfu-mode 1)
+        (corfu-popupinfo-mode 1))
+    (when (fboundp 'global-completion-preview-mode)
+      (global-completion-preview-mode 1))))
+
+;; cape - complete file paths, language keywords and words from open buffers,
+;; including when no language server is running
+(use-package cape
+  :ensure t
+  :demand t
+  :config
+  (defun its/fallback-completion ()
+    "Offer files, keywords and buffer words after the mode's own completion."
+    (dolist (capf '(cape-file cape-keyword cape-dabbrev))
+      (add-hook 'completion-at-point-functions capf 90 t)))
+  (add-hook 'prog-mode-hook #'its/fallback-completion)
+  ;; Twig and YAML are not always prog-mode descendants.
+  (dolist (hook '(twig-mode-hook yaml-mode-hook yaml-ts-mode-hook))
+    (add-hook hook #'its/fallback-completion))
+  ;; Dictionary completion errors without a system word list.
+  (setopt text-mode-ispell-word-completion nil)
+  ;; Try the fallbacks when the language server has no match.
+  (advice-add 'eglot-completion-at-point :around #'cape-wrap-nonexclusive))
+
+;; yaml mode
+(use-package yaml-mode
+  :ensure t)
+
+;; tree-sitter - syntax highlighting from a real parser
+;; Run M-x its/install-grammars once per machine (needs git and a C compiler).
+;; Languages without a grammar keep their regular mode and highlighting.
+(require 'treesit)
+(setopt treesit-font-lock-level 4)
+
+(defconst its/treesit-sources
+  '((ruby "https://github.com/tree-sitter/tree-sitter-ruby" "v0.23.1")
+    (javascript "https://github.com/tree-sitter/tree-sitter-javascript" "v0.23.1")
+    (jsdoc "https://github.com/tree-sitter/tree-sitter-jsdoc" "v0.23.2")
+    (typescript "https://github.com/tree-sitter/tree-sitter-typescript" "v0.23.2"
+                "typescript/src")
+    (tsx "https://github.com/tree-sitter/tree-sitter-typescript" "v0.23.2"
+         "tsx/src")
+    (css "https://github.com/tree-sitter/tree-sitter-css" "v0.23.1")
+    (json "https://github.com/tree-sitter/tree-sitter-json" "v0.24.8")
+    (yaml "https://github.com/tree-sitter-grammars/tree-sitter-yaml" "v0.7.0"))
+  "Grammars used by this configuration, pinned to known-good versions.")
+
+(defun its/enable-treesit-modes ()
+  "Use tree-sitter modes for every language whose grammar is installed."
+  (when (treesit-available-p)
+    (pcase-dolist (`(,language ,mode ,ts-mode)
+                   '((ruby ruby-mode ruby-ts-mode)
+                     (javascript js-mode js-ts-mode)
+                     (javascript javascript-mode js-ts-mode)
+                     (typescript typescript-mode typescript-ts-mode)
+                     (css css-mode css-ts-mode)
+                     (json js-json-mode json-ts-mode)
+                     (yaml yaml-mode yaml-ts-mode)))
+      (when (treesit-language-available-p language)
+        (add-to-list 'major-mode-remap-alist (cons mode ts-mode))))
+    (when (treesit-language-available-p 'tsx)
+      (add-to-list 'auto-mode-alist '("\\.tsx\\'" . tsx-ts-mode)))))
+
+(defun its/install-grammars ()
+  "Download and compile the missing tree-sitter grammars, then enable them."
+  (interactive)
+  (unless (treesit-available-p)
+    (user-error "This Emacs was built without tree-sitter support"))
+  (dolist (source its/treesit-sources)
+    (add-to-list 'treesit-language-source-alist source)
+    (unless (treesit-language-available-p (car source))
+      (message "Installing %s grammar..." (car source))
+      (with-demoted-errors "Grammar failed: %S"
+        (treesit-install-language-grammar (car source)))))
+  (its/enable-treesit-modes)
+  (let ((missing (seq-remove #'treesit-language-available-p
+                             (mapcar #'car its/treesit-sources))))
+    (message (if missing "Still missing: %s (see *Messages*)"
+               "All grammars installed; reopen files to use them%s")
+             (or missing ""))))
+
+(its/enable-treesit-modes)
 
 ;; vterm - terminal emulator for long-running development processes
 (use-package vterm
@@ -198,7 +293,7 @@
 ;; emmet - HTML/CSS abbreviation expansion
 (use-package emmet-mode
   :ensure t
-  :hook ((html-mode mhtml-mode css-mode scss-mode) . emmet-mode)
+  :hook ((html-mode mhtml-mode css-mode css-ts-mode scss-mode) . emmet-mode)
   :bind (:map emmet-mode-keymap
               ("C-c e" . emmet-expand-line)))
 
@@ -267,14 +362,36 @@ Keep workspace TypeScript preferred unless explicitly overridden."
                               (list :path override)
                             (list :fallbackPath fallback))))))))
 
+(defun its/ruby-server-command ()
+  "Choose the Ruby server for this buffer.
+Ruby LSP only reports RuboCop offenses if the project's Gemfile has RuboCop.
+Without a Gemfile, talk to RuboCop directly so diagnostics still work."
+  (if (and (executable-find "rubocop")
+           (not (and (executable-find "ruby-lsp")
+                     (locate-dominating-file default-directory "Gemfile"))))
+      '("rubocop" "--lsp")
+    '("ruby-lsp" :initializationOptions
+      (:formatter "rubocop" :linters ["rubocop"]))))
+
+(defun its/eglot-ruby-contact (&rest _)
+  "Return the Ruby server command when Eglot connects."
+  (its/ruby-server-command))
+
 (defun its/eglot-server-executable ()
   "Return the executable configured for this buffer's language."
   (cond
-   ((derived-mode-p 'ruby-mode 'ruby-ts-mode) "ruby-lsp")
+   ((derived-mode-p 'ruby-mode 'ruby-ts-mode) (car (its/ruby-server-command)))
    ((derived-mode-p 'html-mode 'mhtml-mode 'html-ts-mode)
     "vscode-html-language-server")
    ((derived-mode-p 'css-mode 'css-ts-mode 'scss-mode)
     "vscode-css-language-server")
+   ((derived-mode-p 'js-json-mode 'json-ts-mode) "vscode-json-language-server")
+   ((derived-mode-p 'php-mode) "intelephense")
+   ((derived-mode-p 'yaml-mode 'yaml-ts-mode) "yaml-language-server")
+   ;; bash-language-server does not understand zsh and friends.
+   ((derived-mode-p 'sh-mode)
+    (when (memq (bound-and-true-p sh-shell) '(sh bash))
+      "bash-language-server"))
    ((derived-mode-p 'js-mode 'js-ts-mode 'typescript-mode
                     'typescript-ts-mode 'tsx-ts-mode)
     "typescript-language-server")))
@@ -293,16 +410,12 @@ Remote/TRAMP buffers are intentionally left to manual Eglot setup."
 (use-package eglot
   :ensure nil
   :demand t
-  :custom
-  ;; These servers expect an object, not JSON null, for their settings.
-  ;; Project .dir-locals.el can still override this configuration.
-  (eglot-workspace-configuration
-   '(:css (:validate t :format (:enable t))
-     :scss (:validate t :format (:enable t))))
   :hook ((ruby-mode ruby-ts-mode
           js-mode js-ts-mode typescript-mode typescript-ts-mode tsx-ts-mode
           html-mode mhtml-mode html-ts-mode
-          css-mode css-ts-mode scss-mode) . its/eglot-ensure-if-server)
+          css-mode css-ts-mode scss-mode
+          js-json-mode json-ts-mode php-mode yaml-mode yaml-ts-mode sh-mode)
+         . its/eglot-ensure-if-server)
   :bind (("M-." . xref-find-definitions)
          ("M-," . xref-go-back)
          ("C-c x r" . xref-find-references)
@@ -317,13 +430,24 @@ Remote/TRAMP buffers are intentionally left to manual Eglot setup."
          ("C-c r c" . flymake-show-buffer-diagnostics)
          ("C-c r a" . eglot-format-buffer))
   :config
-  ;; Ruby LSP supplies Ruby navigation/completion AND RuboCop diagnostics.
-  ;; Run ruby-lsp directly: it composes its own bundle with the project's.
-  ;; RuboCop MUST be in the project's Gemfile (see the setup guide).
+  ;; These servers expect an object, not JSON null, for their settings.
+  ;; This is a plain variable, so use-package's :custom would not set it.
+  ;; Project .dir-locals.el can still override this configuration.
+  (setq-default eglot-workspace-configuration
+                '(:css (:validate t :format (:enable t))
+                  :scss (:validate t :format (:enable t))
+                  :json (:validate (:enable t) :format (:enable t))))
+  ;; With a Gemfile: Ruby LSP for navigation, completion and RuboCop.
+  ;; Without one: RuboCop's own server, for diagnostics and formatting.
   (add-to-list 'eglot-server-programs
-               '((ruby-mode ruby-ts-mode)
-                 . ("ruby-lsp" :initializationOptions
-                    (:formatter "rubocop" :linters ["rubocop"]))))
+               '((ruby-mode ruby-ts-mode) . its/eglot-ruby-contact))
+  (add-to-list 'eglot-server-programs
+               '((php-mode :language-id "php") . ("intelephense" "--stdio")))
+  (add-to-list 'eglot-server-programs
+               '(((js-json-mode :language-id "json")
+                  (json-ts-mode :language-id "json"))
+                 . ("vscode-json-language-server" "--stdio"
+                    :initializationOptions (:provideFormatter t))))
   (add-to-list 'eglot-server-programs
                '(((js-mode :language-id "javascript")
                   (js-ts-mode :language-id "javascript")
@@ -358,6 +482,11 @@ Remote/TRAMP buffers are intentionally left to manual Eglot setup."
          ("C-c x l" . flymake-show-buffer-diagnostics)
          ("C-c x L" . flymake-show-project-diagnostics)
          ("C-c x e" . its/toggle-inline-diagnostics)))
+
+;; Emacs Lisp has a built-in checker; it only compiles files you trust.
+(add-hook 'emacs-lisp-mode-hook #'flymake-mode)
+(when (boundp 'trusted-content)
+  (add-to-list 'trusted-content "~/repos/.dotfiles/emacs/"))
 
 (use-package eldoc
   :ensure nil
@@ -429,6 +558,8 @@ fails, saving stops; fix the error or toggle this mode off to save."
           (princ "Remote buffer: automatic local-tool detection is disabled.\n")
         (dolist (program '("node" "npm" "typescript-language-server" "tsserver"
                            "vscode-html-language-server" "vscode-css-language-server"
+                           "vscode-json-language-server" "intelephense"
+                           "yaml-language-server" "bash-language-server" "shellcheck"
                            "ruby" "gem" "bundle" "ruby-lsp" "rubocop"))
           (princ (format "%-30s %s\n" program
                          (or (executable-find program) "NOT FOUND"))))
@@ -437,7 +568,12 @@ fails, saving stops; fix the error or toggle this mode off to save."
                        (or (its/npm-global-tsserver) "not found"))))
       (princ "\nThis reports executable discovery, not server health or gem versions.\n")
       (princ "For connection errors: M-x eglot-events-buffer and *Messages*.\n")
-      (princ "Ruby: RuboCop must also be in your project's Gemfile.\n")
+      (princ (format "Missing tree-sitter grammars: %s\n"
+                     (or (and (treesit-available-p)
+                              (seq-remove #'treesit-language-available-p
+                                          (mapcar #'car its/treesit-sources)))
+                         (if (treesit-available-p) "none" "not supported by this Emacs"))))
+      (princ "Ruby: with a Gemfile, RuboCop must be listed in it.\n")
       (princ "After installing tools, restart Emacs and run M-x eglot.\n"))))
 
 ;; inf-ruby - ruby REPL
